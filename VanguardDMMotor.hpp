@@ -2,10 +2,9 @@
 
 // clang-format off
 /* === MODULE MANIFEST V2 ===
-module_description: 达妙 DM 电机 CAN 驱动（支持自定义 MIT 量程 ±π/10/10 与在线超时检测）/ Damiao DM motor CAN driver with configurable MIT ranges and online timeout tracking
+module_description: 达妙 DM 电机 CAN 驱动（支持自定义 MIT 量程与在线超时检测）/ Damiao DM motor CAN driver with configurable MIT ranges and online timeout tracking
 depends:
-- id: QDU-Robomaster/Motor
-  ref: same-or-dev
+- QDU-Robomaster/Motor@same-or-dev
 === END MANIFEST === */
 // clang-format on
 
@@ -23,40 +22,51 @@ depends:
 #include "timebase.hpp"
 
 /**
- * @brief 达妙（DM）电机 CAN 驱动，支持 DM4310/DM6006/DM6220 自定义量程及显式在线状态跟踪。
+ * @brief 达妙（DM）电机 CAN 驱动（支持 DM4310/DM6006/DM6220 自定义 MIT
+ * 量程与在线超时跟踪） Damiao DM motor CAN driver with configurable MIT ranges and online
+ * tracking
+ * @note 发送与状态更新均在调用线程非阻塞执行；反馈在 CAN 接收回调中写入无锁快照。
+ *       Transmission and state decoding run non-blockingly in the caller thread while CAN
+ * RX stores into a lock-free snapshot.
  */
 class VanguardDMMotor : public Motor
 {
  public:
-  /**
-   * @brief 电机配置参数。
-   */
+  /// 电机 CAN 与 MIT 量程配置参数 / Motor CAN and MIT range configuration parameters
   struct Param
   {
-    uint16_t can_id = 1;       ///< 控制命令 CAN 标准 ID
-    uint16_t feedback_id = 0;  ///< 反馈帧 CAN 标准 ID；为 0 时默认 0x10 + can_id
-    bool reverse = false;      ///< 是否对反馈与下发位置/速度/力矩取反
-    float p_max = 3.14159265f; ///< MIT 位置量程 (rad)
-    float v_max = 10.0f;       ///< MIT 速度量程 (rad/s)
-    float t_max = 10.0f;       ///< MIT 力矩量程 (N·m)
-    float kp_max = 500.0f;     ///< MIT 刚度上限
-    float kd_max = 5.0f;       ///< MIT 阻尼上限
-    uint32_t timeout_ms = 200; ///< 反馈离线超时阈值 (ms)
+    uint16_t can_id = 1;  ///< 控制命令标准 CAN ID / Control command standard CAN ID
+    uint16_t feedback_id =
+        0;  ///< 反馈帧标准 CAN ID；为 0 时使用 0x10 + can_id / Feedback standard CAN ID;
+            ///< defaults to 0x10 + can_id when 0
+    bool reverse = false;  ///< 是否对位置、速度、力矩取反 / Reverse sign of position,
+                           ///< velocity, and torque
+    float p_max =
+        3.14159265f;  ///< MIT 位置满量程 (rad) / MIT position full-scale bound (rad)
+    float v_max =
+        10.0f;  ///< MIT 速度满量程 (rad/s) / MIT velocity full-scale bound (rad/s)
+    float t_max = 10.0f;    ///< MIT 力矩满量程 (N·m) / MIT torque full-scale bound (N·m)
+    float kp_max = 500.0f;  ///< MIT 刚度上限 / Maximum MIT proportional gain
+    float kd_max = 5.0f;    ///< MIT 阻尼上限 / Maximum MIT derivative gain
+    uint32_t timeout_ms =
+        200;  ///< 反馈离线超时阈值 (ms) / Feedback offline timeout threshold (ms)
   };
 
   /**
-   * @brief 构造 VanguardDMMotor 并注册反馈接收过滤器。
+   * @brief 构造 VanguardDMMotor 并注册反馈接收过滤器
+   *        Construct VanguardDMMotor and register the CAN feedback filter
+   * @param can_bus 绑定的 CAN 总线外设引用 / Bound CAN bus peripheral reference
+   * @param param 电机参数配置 / Motor parameter configuration
    */
-  VanguardDMMotor(LibXR::CAN& can_bus,
-                  const Param& param = {.can_id = 1,
-                                        .feedback_id = 0,
-                                        .reverse = false,
-                                        .p_max = 3.14159265f,
-                                        .v_max = 10.0f,
-                                        .t_max = 10.0f,
-                                        .kp_max = 500.0f,
-                                        .kd_max = 5.0f,
-                                        .timeout_ms = 200})
+  VanguardDMMotor(LibXR::CAN& can_bus, const Param& param = {.can_id = 1,
+                                                             .feedback_id = 0,
+                                                             .reverse = false,
+                                                             .p_max = 3.14159265f,
+                                                             .v_max = 10.0f,
+                                                             .t_max = 10.0f,
+                                                             .kp_max = 500.0f,
+                                                             .kd_max = 5.0f,
+                                                             .timeout_ms = 200})
       : param_(param),
         can_(std::addressof(can_bus)),
         feedback_id_(param.feedback_id != 0U
@@ -65,14 +75,14 @@ class VanguardDMMotor : public Motor
   {
     auto rx_callback = LibXR::CAN::Callback::Create(
         [](bool in_isr, VanguardDMMotor* self, const LibXR::CAN::ClassicPack& pack)
-        { RxCallback(in_isr, self, pack); },
-        this);
+        { RxCallback(in_isr, self, pack); }, this);
     can_->Register(rx_callback, LibXR::CAN::Type::STANDARD,
                    LibXR::CAN::FilterMode::ID_RANGE, feedback_id_, feedback_id_);
   }
 
   /**
-   * @brief 发送使能帧 (0xFC)；超温时拒绝使能并下发失能帧。
+   * @brief 发送使能帧 (0xFC)；处于过温保护时拒绝使能并改发失能帧
+   *        Send the enable frame (0xFC); forces disable if over-temperature
    */
   void Enable() override
   {
@@ -81,21 +91,26 @@ class VanguardDMMotor : public Motor
       Disable();
       return;
     }
-    SendSpecialCmd(0xFCU);
+    static_cast<void>(SendSpecialCmd(0xFCU));
   }
 
   /**
-   * @brief 发送失能帧 (0xFD)。
+   * @brief 发送失能帧 (0xFD) / Send the disable frame (0xFD)
    */
-  void Disable() override { SendSpecialCmd(0xFDU); }
+  void Disable() override { static_cast<void>(SendSpecialCmd(0xFDU)); }
 
   /**
-   * @brief 松开电机，发送失能帧 (0xFD)。
+   * @brief 松开电机并发送失能帧 (0xFD) / Relax the motor and send the disable frame
+   * (0xFD)
    */
   void Relax() override { Disable(); }
 
   /**
-   * @brief 取出最新反馈并解码；未收到过反馈或超过 timeout_ms 未刷新返回 NO_RESPONSE。
+   * @brief 拉取最新反馈快照并判断在线超时状态
+   *        Pull the latest feedback snapshot and check online timeout
+   * @return 在线返回 ErrorCode::OK；未收到或超时返回 ErrorCode::NO_RESPONSE
+   *         ErrorCode::OK when fresh feedback is within timeout; otherwise
+   * ErrorCode::NO_RESPONSE
    */
   LibXR::ErrorCode Update() override
   {
@@ -127,7 +142,11 @@ class VanguardDMMotor : public Motor
   }
 
   /**
-   * @brief 查询电机反馈是否在指定超时窗口内在线。
+   * @brief 查询反馈是否在超时窗口内在线
+   *        Check whether motor feedback arrived within the timeout window
+   * @param timeout_ms 自定义超时阈值 (ms)；为 0 时使用构造参数
+   *                   Custom timeout threshold in ms; uses param_.timeout_ms when 0
+   * @return true 表示在线 / true if online
    */
   bool IsOnline(uint32_t timeout_ms = 0U) const
   {
@@ -140,24 +159,33 @@ class VanguardDMMotor : public Motor
            limit;
   }
 
+  /// 是否至少收到过一帧有效反馈 / Whether at least one valid feedback frame has arrived
   bool HasFeedback() const { return has_feedback_; }
+
+  /// 是否触发过温保护 (>90℃) / Whether over-temperature (>90 C) is active
   bool IsOverTemp() const { return has_feedback_ && feedback_.temp > 90.0f; }
+
+  /// 获取控制 CAN ID / Get configured control CAN ID
   uint16_t GetCanId() const { return param_.can_id; }
 
+  /// 获取最近解码的电机反馈 / Get the latest decoded motor feedback
   const Feedback& GetFeedback() override { return feedback_; }
 
   /**
-   * @brief 按控制模式下发控制帧（需确保已收到有效反馈且使能）。
+   * @brief 按 Motor 接口下发控制指令（支持纯力矩与 MIT 模式）
+   *        Dispatch control command per Motor interface (MODE_TORQUE and MODE_MIT)
+   * @param cmd 电机控制指令 / Motor control command
    */
   void Control(const MotorCmd& cmd) override
   {
     switch (cmd.mode)
     {
       case ControlMode::MODE_TORQUE:
-        MITControl(0.0f, 0.0f, 0.0f, 0.0f, cmd.torque);
+        static_cast<void>(MITControl(0.0f, 0.0f, 0.0f, 0.0f, cmd.torque));
         break;
       case ControlMode::MODE_MIT:
-        MITControl(cmd.position, cmd.velocity, cmd.kp, cmd.kd, cmd.torque);
+        static_cast<void>(
+            MITControl(cmd.position, cmd.velocity, cmd.kp, cmd.kd, cmd.torque));
         break;
       default:
         break;
@@ -165,7 +193,8 @@ class VanguardDMMotor : public Motor
   }
 
   /**
-   * @brief 发送清错帧 (0xFB)；超温时拒绝清错并保持失能。
+   * @brief 发送清错帧 (0xFB)；处于过温保护时拒绝清错并保持失能
+   *        Send clear-error frame (0xFB); keeps disabled when over-temperature
    */
   void ClearError() override
   {
@@ -174,23 +203,33 @@ class VanguardDMMotor : public Motor
       Disable();
       return;
     }
-    SendSpecialCmd(0xFBU);
+    static_cast<void>(SendSpecialCmd(0xFBU));
   }
 
   /**
-   * @brief 发送保存零点帧 (0xFE)。
+   * @brief 发送保存零点帧 (0xFE) / Send save-zero-point frame (0xFE)
    */
-  void SaveZeroPoint() override { SendSpecialCmd(0xFEU); }
+  void SaveZeroPoint() override { static_cast<void>(SendSpecialCmd(0xFEU)); }
 
   /**
-   * @brief 发送 MIT 控制帧；输入非有限或超温 (>90℃) 时安全拦截。
+   * @brief 打包并发送 MIT 控制帧；非法浮点输入或超温 (>90℃) 时拒绝发送
+   *        Pack and transmit an MIT control frame; rejects non-finite inputs or overtemp
+   * (>90 C)
+   * @param pos 目标位置 (rad) / Target position (rad)
+   * @param vel 目标角速度 (rad/s) / Target angular velocity (rad/s)
+   * @param kp 位置刚度系数 / Position proportional gain
+   * @param kd 速度阻尼系数 / Velocity derivative gain
+   * @param tor 前馈力矩 (N·m) / Feedforward torque (N·m)
+   * @return 发送入队返回 ErrorCode::OK 或队列错误；非法参数返回 ARG_ERR；超温返回
+   * STATE_ERR Queue ErrorCode on transmit; ARG_ERR on non-finite input; STATE_ERR on
+   * overtemp
    */
-  void MITControl(float pos, float vel, float kp, float kd, float tor)
+  LibXR::ErrorCode MITControl(float pos, float vel, float kp, float kd, float tor)
   {
     if (!std::isfinite(pos) || !std::isfinite(vel) || !std::isfinite(kp) ||
         !std::isfinite(kd) || !std::isfinite(tor))
     {
-      return;
+      return LibXR::ErrorCode::ARG_ERR;
     }
 
     if (has_feedback_ && feedback_.temp > 90.0f)
@@ -199,7 +238,7 @@ class VanguardDMMotor : public Motor
       XR_LOG_WARN("VanguardDMMotor %u overtemp (%.1f C), disabled",
                   static_cast<unsigned>(param_.can_id),
                   static_cast<double>(feedback_.temp));
-      return;
+      return LibXR::ErrorCode::STATE_ERR;
     }
 
     pos = std::clamp(pos, -param_.p_max, param_.p_max);
@@ -230,11 +269,21 @@ class VanguardDMMotor : public Motor
     tx_pack.data[5] = static_cast<uint8_t>((kd_u >> 4) & 0xFF);
     tx_pack.data[6] = static_cast<uint8_t>(((kd_u & 0xF) << 4) | ((tor_u >> 8) & 0xF));
     tx_pack.data[7] = static_cast<uint8_t>(tor_u & 0xFF);
-    can_->AddMessage(tx_pack);
+    return can_->AddMessage(tx_pack);
   }
 
+  /// 监控周期空钩子（供静态装配调用）/ Periodic monitor hook for static assembly
+  void OnMonitor() {}
+
  private:
-  void SendSpecialCmd(uint8_t cmd_byte)
+  /// 携带接收时间戳的 CAN 快照载荷 / CAN frame bundled with RX timestamp
+  struct TimedPack
+  {
+    LibXR::CAN::ClassicPack pack{};
+    LibXR::MicrosecondTimestamp rx_us{};
+  };
+
+  LibXR::ErrorCode SendSpecialCmd(uint8_t cmd_byte)
   {
     LibXR::CAN::ClassicPack tx_pack{};
     tx_pack.id = param_.can_id;
@@ -242,13 +291,16 @@ class VanguardDMMotor : public Motor
     tx_pack.dlc = 8;
     std::memset(tx_pack.data, 0xFF, 7);
     tx_pack.data[7] = cmd_byte;
+    LibXR::ErrorCode err = LibXR::ErrorCode::FAILED;
     for (uint8_t attempt = 0U; attempt < 3U; ++attempt)
     {
-      if (can_->AddMessage(tx_pack) == LibXR::ErrorCode::OK)
+      err = can_->AddMessage(tx_pack);
+      if (err == LibXR::ErrorCode::OK)
       {
-        break;
+        return LibXR::ErrorCode::OK;
       }
     }
+    return err;
   }
 
   static uint16_t FloatToUint(float x, float x_min, float x_max, int bits)
@@ -259,15 +311,14 @@ class VanguardDMMotor : public Motor
       return 0U;
     }
     const float clamped = std::clamp(x, x_min, x_max);
-    return static_cast<uint16_t>((clamped - x_min) *
-                                 static_cast<float>((1 << bits) - 1) / span);
+    return static_cast<uint16_t>((clamped - x_min) * static_cast<float>((1 << bits) - 1) /
+                                 span);
   }
 
   static float UintToFloat(int x_int, float x_min, float x_max, int bits)
   {
     const float span = x_max - x_min;
-    return static_cast<float>(x_int) * span / static_cast<float>((1 << bits) - 1) +
-           x_min;
+    return static_cast<float>(x_int) * span / static_cast<float>((1 << bits) - 1) + x_min;
   }
 
   static void RxCallback(bool in_isr, VanguardDMMotor* self,
@@ -278,8 +329,7 @@ class VanguardDMMotor : public Motor
     {
       return;
     }
-    self->feedback_frame_.Store(
-        TimedPack{pack, LibXR::Timebase::GetMicroseconds()});
+    self->feedback_frame_.Store(TimedPack{pack, LibXR::Timebase::GetMicroseconds()});
   }
 
   void Decode(const LibXR::CAN::ClassicPack& pack)
@@ -289,14 +339,13 @@ class VanguardDMMotor : public Motor
     feedback_.position = UintToFloat(
         static_cast<int>((static_cast<uint16_t>(pack.data[1]) << 8) | pack.data[2]),
         -param_.p_max, param_.p_max, 16);
-    feedback_.omega = UintToFloat(
-        static_cast<int>((static_cast<uint16_t>(pack.data[3]) << 4) |
-                         (pack.data[4] >> 4)),
-        -param_.v_max, param_.v_max, 12);
+    feedback_.omega =
+        UintToFloat(static_cast<int>((static_cast<uint16_t>(pack.data[3]) << 4) |
+                                     (pack.data[4] >> 4)),
+                    -param_.v_max, param_.v_max, 12);
     feedback_.velocity = feedback_.omega * 60.0f / static_cast<float>(LibXR::TWO_PI);
     feedback_.torque = UintToFloat(
-        static_cast<int>((static_cast<uint16_t>(pack.data[4] & 0xF) << 8) |
-                         pack.data[5]),
+        static_cast<int>((static_cast<uint16_t>(pack.data[4] & 0xF) << 8) | pack.data[5]),
         -param_.t_max, param_.t_max, 12);
     feedback_.temp =
         static_cast<float>(pack.data[6] > pack.data[7] ? pack.data[6] : pack.data[7]);
@@ -310,12 +359,6 @@ class VanguardDMMotor : public Motor
     }
     feedback_.abs_angle = feedback_.position;
   }
-
-  struct TimedPack
-  {
-    LibXR::CAN::ClassicPack pack{};
-    LibXR::MicrosecondTimestamp rx_us{};
-  };
 
   Param param_;
   LibXR::CAN* can_;
