@@ -115,12 +115,12 @@ class VanguardDMMotor : public Motor
   LibXR::ErrorCode Update() override
   {
     TimedPack timed;
-    const auto now = LibXR::Timebase::GetMicroseconds();
     if (feedback_frame_.LoadLatest(timed))
     {
       Decode(timed.pack);
       has_feedback_ = true;
       last_online_time_ = timed.rx_us;
+      const auto now = LibXR::Timebase::GetMicroseconds();
       if ((now - last_online_time_).ToMillisecond() > param_.timeout_ms)
       {
         return LibXR::ErrorCode::NO_RESPONSE;
@@ -133,6 +133,7 @@ class VanguardDMMotor : public Motor
       return LibXR::ErrorCode::NO_RESPONSE;
     }
 
+    const auto now = LibXR::Timebase::GetMicroseconds();
     if ((now - last_online_time_).ToMillisecond() > param_.timeout_ms)
     {
       return LibXR::ErrorCode::NO_RESPONSE;
