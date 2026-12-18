@@ -223,8 +223,8 @@ class VanguardDMMotor : public Motor
   const Feedback& GetFeedback() override { return feedback_; }
 
   /**
-   * @brief 按 Motor 接口下发控制指令（支持纯力矩与 MIT 模式）。
-   *        Dispatch control command per Motor interface (MODE_TORQUE and MODE_MIT).
+   * @brief 按 Motor 接口下发位置速度、纯力矩或 MIT 指令。
+   *        Dispatch position-speed, torque or MIT commands.
    *
    * @param cmd 电机控制指令。
    *            Motor control command.
@@ -233,6 +233,9 @@ class VanguardDMMotor : public Motor
   {
     switch (cmd.mode)
     {
+      case ControlMode::MODE_POSITION:
+        static_cast<void>(PositionControl(cmd.position, cmd.velocity));
+        break;
       case ControlMode::MODE_TORQUE:
         static_cast<void>(MITControl(0.0f, 0.0f, 0.0f, 0.0f, cmd.torque));
         break;
@@ -264,6 +267,37 @@ class VanguardDMMotor : public Motor
    *        Send save-zero-point frame (0xFE).
    */
   void SaveZeroPoint() override { static_cast<void>(SendSpecialCmd(0xFEU)); }
+
+  /**
+   * @brief 位置速度模式：目标位置 (rad) 和速度上限 (rad/s)。
+   *        POS_VEL uses the configured full CAN ID (e.g. 0x102) and two LE floats.
+   */
+  LibXR::ErrorCode PositionControl(float pos, float speed_limit)
+  {
+    if (IsOverTemp())
+    {
+      Disable();
+      return LibXR::ErrorCode::STATE_ERR;
+    }
+    if (!std::isfinite(pos) || !std::isfinite(speed_limit) || speed_limit < 0.0f ||
+        !std::isfinite(param_.p_max) || param_.p_max <= 0.0f ||
+        !std::isfinite(param_.v_max) || param_.v_max <= 0.0f)
+    {
+      return LibXR::ErrorCode::ARG_ERR;
+    }
+
+    pos = std::clamp(pos, -param_.p_max, param_.p_max);
+    // Direction applies to the target only. The speed limit is a magnitude.
+    const float payload[2] = {param_.reverse ? -pos : pos,
+                              std::min(speed_limit, param_.v_max)};
+    static_assert(sizeof(payload) == 8);
+    LibXR::CAN::ClassicPack tx_pack{};
+    tx_pack.id = param_.can_id;
+    tx_pack.type = LibXR::CAN::Type::STANDARD;
+    tx_pack.dlc = 8;
+    std::memcpy(tx_pack.data, payload, sizeof(payload));
+    return can_->AddMessage(tx_pack);
+  }
 
   /**
    * @brief 打包并发送 MIT 控制帧；非法浮点输入或超温 (>90℃) 时拒绝发送。
